@@ -45,6 +45,8 @@ pub enum TxOutError {
     NonUnspendableZeroValue,
     /// Zero value pedersen commitment with provably unspendable script
     ZeroValueCommitment,
+    /// An explicit amount exceeds Elements' maximum money range
+    ExplicitAmountOutOfRange,
     /// Incorrect Blinding factors
     IncorrectBlindingFactors,
 }
@@ -69,6 +71,9 @@ impl fmt::Display for TxOutError {
                     in which case the verification check can ignore the txout"
                 )
             }
+            TxOutError::ExplicitAmountOutOfRange => {
+                write!(f, "Explicit amount is outside the allowed money range")
+            }
             TxOutError::IncorrectBlindingFactors => {
                 write!(f, "Incorrect Blinding factors")
             }
@@ -79,16 +84,22 @@ impl fmt::Display for TxOutError {
 /// Transaction Verification Errors
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum VerificationError {
+    /// Amount-proof verification does not apply to coinbase transactions
+    CoinbaseTransaction,
     /// Verification of rangeproof failed
     RangeProofError(usize, secp256k1_zkp::Error),
     /// Missing Range Proof
     RangeProofMissing(usize),
+    /// An explicit output carries a range proof
+    UnexpectedRangeProof(usize),
     /// Verification of `SurjectionProof` failed
     SurjectionProofError(usize, secp256k1_zkp::Error),
     /// Surjection Proof verification error
     SurjectionProofVerificationError(usize),
     /// Missing Range Proof
     SurjectionProofMissing(usize),
+    /// An explicit output asset carries a surjection proof
+    UnexpectedSurjectionProof(usize),
     /// Spent Txout error
     SpentTxOutError(usize, TxOutError),
     /// Current transaction txout error
@@ -106,6 +117,9 @@ pub enum VerificationError {
 impl fmt::Display for VerificationError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
+            VerificationError::CoinbaseTransaction => {
+                write!(f, "Amount-proof verification does not apply to coinbase transactions")
+            }
             VerificationError::RangeProofError(i, e) => {
                 write!(f, "Rangeproof Error {} : for output index {}", i, e)
             }
@@ -143,8 +157,18 @@ impl fmt::Display for VerificationError {
             VerificationError::RangeProofMissing(i) => {
                 write!(f, "Missing Rangeproof for output index {}", i)
             }
+            VerificationError::UnexpectedRangeProof(i) => {
+                write!(f, "Unexpected Rangeproof for explicit output index {}", i)
+            }
             VerificationError::SurjectionProofMissing(i) => {
                 write!(f, "Missing Surjection Proof for output index {}", i)
+            }
+            VerificationError::UnexpectedSurjectionProof(i) => {
+                write!(
+                    f,
+                    "Unexpected Surjection Proof for explicit asset at output index {}",
+                    i
+                )
             }
         }
     }
@@ -916,6 +940,9 @@ impl TxOut {
         match self.value {
             Value::Null => Err(TxOutError::UnExpectedNullValue),
             Value::Explicit(value) => {
+                if value > MAX_MONEY {
+                    return Err(TxOutError::ExplicitAmountOutOfRange);
+                }
                 if value == 0 {
                     // zero values are only allowed if they are provably
                     // unspendable.
@@ -1353,6 +1380,7 @@ impl Transaction {
         secp: &Secp256k1<secp256k1_zkp::All>,
         spent_utxos: &[TxOut],
     ) -> Result<(), VerificationError> {
+        self.verify_tx_amt_proofs_preconditions(spent_utxos)?;
         if let Some((input_index, _)) = self
             .input
             .iter()
@@ -1379,7 +1407,21 @@ impl Transaction {
         spent_utxos: &[TxOut],
         pegged_asset: AssetId,
     ) -> Result<(), VerificationError> {
+        self.verify_tx_amt_proofs_preconditions(spent_utxos)?;
         self.verify_tx_amt_proofs_inner(secp, spent_utxos, Some(pegged_asset))
+    }
+
+    fn verify_tx_amt_proofs_preconditions(
+        &self,
+        spent_utxos: &[TxOut],
+    ) -> Result<(), VerificationError> {
+        if self.is_coinbase() {
+            return Err(VerificationError::CoinbaseTransaction);
+        }
+        if spent_utxos.len() != self.input.len() {
+            return Err(VerificationError::UtxoInputLenMismatch);
+        }
+        Ok(())
     }
 
     fn verify_tx_amt_proofs_inner(
@@ -1388,23 +1430,7 @@ impl Transaction {
         spent_utxos: &[TxOut],
         pegged_asset: Option<AssetId>,
     ) -> Result<(), VerificationError> {
-        if spent_utxos.len() != self.input.len() {
-            return Err(VerificationError::UtxoInputLenMismatch);
-        }
-        if !self.has_witness() {
-            if let Some((input_index, _)) = self
-                .input
-                .iter()
-                .enumerate()
-                .find(|(_, input)| input.has_issuance())
-            {
-                return Err(issuance_error(
-                    input_index,
-                    CtLocationType::Input,
-                    IssuanceVerificationError::MissingWitnessContainer,
-                ));
-            }
-        }
+        let has_witness_container = self.has_witness();
         let mut in_commits = vec![];
         let mut out_commits = vec![];
         let mut domain = vec![];
@@ -1445,62 +1471,80 @@ impl Transaction {
                             IssuanceVerificationError::ReissuanceTokenMismatch,
                         ));
                     }
-                    if !inp.asset_issuance.inflation_keys.is_null() {
-                        return Err(issuance_error(
-                            i,
-                            CtLocationType::Reissuance,
-                            IssuanceVerificationError::ReissuanceInflationKeys,
-                        ));
-                    }
                 }
-                let arr = [
-                    (
-                        CtLocationType::Issuance,
-                        inp.asset_issuance.amount,
-                        asset_id,
-                        &inp.witness.amount_rangeproof,
-                    ),
-                    (
-                        CtLocationType::Reissuance,
-                        inp.asset_issuance.inflation_keys,
-                        token_id,
-                        &inp.witness.inflation_keys_rangeproof,
-                    ),
-                ];
-                for (ty, value, asset, rangeproof) in arr {
-                    if let Some((generator, commitment)) = verify_issuance_amount(
-                        secp,
+
+                if !inp.asset_issuance.amount.is_null() && !has_witness_container {
+                    return Err(issuance_error(
                         i,
-                        ty,
-                        value,
-                        asset,
-                        rangeproof,
-                        pegged_asset,
-                    )? {
-                        domain.push(generator);
-                        in_commits.push(commitment);
-                    }
+                        CtLocationType::Issuance,
+                        IssuanceVerificationError::MissingWitnessContainer,
+                    ));
+                }
+                if let Some((generator, commitment)) = verify_issuance_amount(
+                    secp,
+                    i,
+                    CtLocationType::Issuance,
+                    inp.asset_issuance.amount,
+                    asset_id,
+                    &inp.witness.amount_rangeproof,
+                    pegged_asset,
+                )? {
+                    domain.push(generator);
+                    in_commits.push(commitment);
+                }
+
+                if !inp.asset_issuance.asset_blinding_nonce.is_null()
+                    && !inp.asset_issuance.inflation_keys.is_null()
+                {
+                    return Err(issuance_error(
+                        i,
+                        CtLocationType::Reissuance,
+                        IssuanceVerificationError::ReissuanceInflationKeys,
+                    ));
+                }
+                if !inp.asset_issuance.inflation_keys.is_null() && !has_witness_container {
+                    return Err(issuance_error(
+                        i,
+                        CtLocationType::Reissuance,
+                        IssuanceVerificationError::MissingWitnessContainer,
+                    ));
+                }
+                if let Some((generator, commitment)) = verify_issuance_amount(
+                    secp,
+                    i,
+                    CtLocationType::Reissuance,
+                    inp.asset_issuance.inflation_keys,
+                    token_id,
+                    &inp.witness.inflation_keys_rangeproof,
+                    pegged_asset,
+                )? {
+                    domain.push(generator);
+                    in_commits.push(commitment);
                 }
             }
         }
 
         for (i, out) in self.output.iter().enumerate() {
+            out.get_asset_gen(secp)
+                .map_err(|e| VerificationError::TxOutError(i, e))?;
+
             // Explicit zero-valued outputs are valid only when provably
             // unspendable, and contribute nothing to the balance equation.
-            // Still validate their asset and any applicable proofs below.
-            if matches!(out.value, Value::Explicit(0))
-                && out.script_pubkey.is_provably_unspendable()
+            if !(matches!(out.value, Value::Explicit(0))
+                && out.script_pubkey.is_provably_unspendable())
             {
-                out.get_asset_gen(secp)
-                    .map_err(|e| VerificationError::TxOutError(i, e))?;
-            } else {
                 let out_commit = out
                     .get_value_commit(secp)
                     .map_err(|e| VerificationError::TxOutError(i, e))?;
                 out_commits.push(out_commit);
             }
+        }
 
-            // rangeproof checks
+        if !secp256k1_zkp::verify_commitments_sum_to_equal(secp, &in_commits, &out_commits) {
+            return Err(VerificationError::BalanceCheckFailed);
+        }
+
+        for (i, out) in self.output.iter().enumerate() {
             if let Some(comm) = out.value.commitment() {
                 let gen = out
                     .get_asset_gen(secp)
@@ -1519,11 +1563,12 @@ impl Transaction {
                         TxOutError::NonUnspendableZeroValue,
                     ));
                 }
-            } else {
-                // No rangeproof checks for explicit values
+            } else if !out.witness.rangeproof.is_empty() {
+                return Err(VerificationError::UnexpectedRangeProof(i));
             }
+        }
 
-            // Surjection proof checks
+        for (i, out) in self.output.iter().enumerate() {
             if let Some(gen) = out.asset.commitment() {
                 let surjectionproof = out
                     .witness
@@ -1533,13 +1578,9 @@ impl Transaction {
                 if !surjectionproof.verify(secp, gen, &domain) {
                     return Err(VerificationError::SurjectionProofVerificationError(i));
                 }
-            } else {
-                // No surjection proof checks for explicit assets
+            } else if !out.witness.surjection_proof.is_empty() {
+                return Err(VerificationError::UnexpectedSurjectionProof(i));
             }
-        }
-        // Final Balance check
-        if !secp256k1_zkp::verify_commitments_sum_to_equal(secp, &in_commits, &out_commits) {
-            return Err(VerificationError::BalanceCheckFailed);
         }
         Ok(())
     }
@@ -2118,7 +2159,7 @@ mod tests {
                     amount: Value::Explicit(1),
                     ..crate::AssetIssuance::null()
                 },
-                ..TxIn::default()
+                ..non_coinbase_input(0)
             }],
             output: vec![],
         };
@@ -2136,9 +2177,93 @@ mod tests {
             ),
             Err(issuance_error(
                 0,
-                CtLocationType::Input,
+                CtLocationType::Issuance,
                 IssuanceVerificationError::MissingWitnessContainer,
             ))
+        );
+    }
+
+    #[test]
+    fn issuance_witness_check_preserves_input_validation_order() {
+        let secp = secp256k1_zkp::Secp256k1::new();
+        let asset = AssetId::from_byte_array([5; 32]);
+        let tx = Transaction {
+            version: 2,
+            lock_time: crate::LockTime::ZERO,
+            input: vec![
+                non_coinbase_input(0),
+                TxIn {
+                    asset_issuance: crate::AssetIssuance {
+                        amount: Value::Explicit(1),
+                        ..crate::AssetIssuance::null()
+                    },
+                    ..non_coinbase_input(1)
+                },
+            ],
+            output: vec![],
+        };
+        let malformed_spent_utxo = TxOut::default();
+        let valid_spent_utxo = explicit_spent_output(asset, 1);
+
+        assert_eq!(
+            tx.verify_tx_amt_proofs_with_issuance(
+                &secp,
+                &[malformed_spent_utxo, valid_spent_utxo],
+                AssetId::LIQUID_BTC,
+            ),
+            Err(VerificationError::SpentTxOutError(
+                0,
+                TxOutError::UnExpectedNullAsset,
+            )),
+        );
+    }
+
+    #[test]
+    fn reissuance_validates_amount_before_rejecting_inflation_keys() {
+        let secp = secp256k1_zkp::Secp256k1::new();
+        let mut rng = thread_rng();
+        let token_blinding_factor = AssetBlindingFactor::new(&mut rng);
+        let mut input = non_coinbase_input(0);
+        input.asset_issuance = crate::AssetIssuance {
+            asset_blinding_nonce: crate::AssetBlindingNonce::from_blinding_factor(
+                token_blinding_factor,
+            ),
+            asset_entropy: crate::AssetEntropy::from_byte_array([6; 32]),
+            amount: Value::Explicit(0),
+            inflation_keys: Value::Explicit(1),
+        };
+        input.witness.script_witness = crate::Witness::from_slice(&[&[0x51]]);
+        let token_id = input.issuance_ids().1;
+        let token_generator = Generator::new_blinded(
+            &secp,
+            token_id.into_tag(),
+            token_blinding_factor.into_inner(),
+        );
+        let tx = Transaction {
+            version: 2,
+            lock_time: crate::LockTime::ZERO,
+            input: vec![input],
+            output: vec![],
+        };
+        let spent_utxo = TxOut {
+            asset: Asset::Confidential(token_generator),
+            value: Value::Explicit(1),
+            nonce: Nonce::Null,
+            script_pubkey: Script::from(vec![0x51]),
+            witness: TxOutWitness::default(),
+        };
+
+        assert_eq!(
+            tx.verify_tx_amt_proofs_with_issuance(
+                &secp,
+                &[spent_utxo],
+                AssetId::LIQUID_BTC,
+            ),
+            Err(issuance_error(
+                0,
+                CtLocationType::Issuance,
+                IssuanceVerificationError::ExplicitZero,
+            )),
         );
     }
 
@@ -2218,13 +2343,216 @@ mod tests {
         }
     }
 
+    fn non_coinbase_input(vout: u32) -> TxIn {
+        TxIn {
+            previous_output: crate::OutPoint {
+                vout,
+                ..crate::OutPoint::default()
+            },
+            ..TxIn::default()
+        }
+    }
+
+    fn nonempty_rangeproof(
+        secp: &Secp256k1<secp256k1_zkp::All>,
+        asset: AssetId,
+        value: u64,
+    ) -> RangeProof {
+        confidential_value_output(
+            secp,
+            asset,
+            value,
+            ValueBlindingFactor::zero(),
+            Script::from(vec![0x51]),
+            1,
+            52,
+        )
+        .witness
+        .rangeproof
+    }
+
+    fn nonempty_surjection_proof(
+        secp: &Secp256k1<secp256k1_zkp::All>,
+        asset: AssetId,
+    ) -> SurjectionProof {
+        let mut rng = thread_rng();
+        let asset_blinding_factor = AssetBlindingFactor::new(&mut rng);
+        SurjectionProof::blind_asset_proof(&mut rng, secp, asset, asset_blinding_factor).unwrap()
+    }
+
     fn transaction_with_outputs(outputs: Vec<TxOut>) -> Transaction {
         Transaction {
             version: 2,
             lock_time: crate::LockTime::ZERO,
-            input: vec![TxIn::default()],
+            input: vec![non_coinbase_input(0)],
             output: outputs,
         }
+    }
+
+    #[test]
+    fn verify_amount_proofs_rejects_coinbase_transaction() {
+        let secp = secp256k1_zkp::Secp256k1::new();
+        let asset = AssetId::LIQUIDTESTNET_BTC;
+        let tx = Transaction {
+            version: 2,
+            lock_time: crate::LockTime::ZERO,
+            input: vec![TxIn::default()],
+            output: vec![explicit_spent_output(asset, 1_000)],
+        };
+        let spent_utxo = explicit_spent_output(asset, 1_000);
+
+        assert_eq!(
+            tx.verify_tx_amt_proofs(&secp, &[spent_utxo]),
+            Err(VerificationError::CoinbaseTransaction),
+        );
+    }
+
+    #[test]
+    fn verify_amount_proofs_checks_shape_before_legacy_issuance_rejection() {
+        let secp = secp256k1_zkp::Secp256k1::new();
+        let issuance = crate::AssetIssuance {
+            amount: Value::Explicit(1),
+            ..crate::AssetIssuance::null()
+        };
+        let coinbase = Transaction {
+            version: 2,
+            lock_time: crate::LockTime::ZERO,
+            input: vec![TxIn {
+                asset_issuance: issuance,
+                ..TxIn::default()
+            }],
+            output: vec![],
+        };
+        let spent_utxo = explicit_spent_output(AssetId::LIQUIDTESTNET_BTC, 1);
+
+        assert_eq!(
+            coinbase.verify_tx_amt_proofs(&secp, &[spent_utxo]),
+            Err(VerificationError::CoinbaseTransaction),
+        );
+
+        let wrong_input_count = Transaction {
+            version: 2,
+            lock_time: crate::LockTime::ZERO,
+            input: vec![TxIn {
+                asset_issuance: issuance,
+                ..non_coinbase_input(0)
+            }],
+            output: vec![],
+        };
+        assert_eq!(
+            wrong_input_count.verify_tx_amt_proofs(&secp, &[]),
+            Err(VerificationError::UtxoInputLenMismatch),
+        );
+    }
+
+    #[test]
+    fn verify_amount_proofs_enforces_explicit_money_range() {
+        let secp = secp256k1_zkp::Secp256k1::new();
+        let asset = AssetId::LIQUIDTESTNET_BTC;
+        let max_value_tx = transaction_with_outputs(vec![explicit_spent_output(asset, MAX_MONEY)]);
+        let max_value_spent = explicit_spent_output(asset, MAX_MONEY);
+
+        max_value_tx
+            .verify_tx_amt_proofs(&secp, core::slice::from_ref(&max_value_spent))
+            .unwrap();
+
+        let input_error = max_value_tx
+            .verify_tx_amt_proofs(
+                &secp,
+                &[explicit_spent_output(asset, MAX_MONEY + 1)],
+            )
+            .unwrap_err();
+        assert_eq!(
+            input_error,
+            VerificationError::SpentTxOutError(0, TxOutError::ExplicitAmountOutOfRange),
+        );
+
+        let output_tx = Transaction {
+            version: 2,
+            lock_time: crate::LockTime::ZERO,
+            input: vec![non_coinbase_input(0), non_coinbase_input(1)],
+            output: vec![explicit_spent_output(asset, MAX_MONEY + 1)],
+        };
+        assert_eq!(
+            output_tx.verify_tx_amt_proofs(
+                &secp,
+                &[
+                    explicit_spent_output(asset, MAX_MONEY),
+                    explicit_spent_output(asset, 1),
+                ],
+            ),
+            Err(VerificationError::TxOutError(
+                0,
+                TxOutError::ExplicitAmountOutOfRange,
+            )),
+        );
+    }
+
+    #[test]
+    fn verify_amount_proofs_rejects_rangeproof_on_explicit_value() {
+        let secp = secp256k1_zkp::Secp256k1::new();
+        let asset = AssetId::LIQUIDTESTNET_BTC;
+        let mut output = explicit_spent_output(asset, 900);
+        output.witness.rangeproof = nonempty_rangeproof(&secp, asset, 900);
+        let tx = transaction_with_outputs(vec![output, TxOut::new_fee(100, asset)]);
+        let spent_utxo = explicit_spent_output(asset, 1_000);
+
+        assert_eq!(
+            tx.verify_tx_amt_proofs(&secp, &[spent_utxo]),
+            Err(VerificationError::UnexpectedRangeProof(0)),
+        );
+    }
+
+    #[test]
+    fn verify_amount_proofs_rejects_surjection_proof_on_explicit_asset() {
+        let secp = secp256k1_zkp::Secp256k1::new();
+        let asset = AssetId::LIQUIDTESTNET_BTC;
+        let mut output = explicit_spent_output(asset, 900);
+        output.witness.surjection_proof = nonempty_surjection_proof(&secp, asset);
+        let tx = transaction_with_outputs(vec![output, TxOut::new_fee(100, asset)]);
+        let spent_utxo = explicit_spent_output(asset, 1_000);
+
+        assert_eq!(
+            tx.verify_tx_amt_proofs(&secp, &[spent_utxo]),
+            Err(VerificationError::UnexpectedSurjectionProof(0)),
+        );
+    }
+
+    #[test]
+    fn verify_amount_proofs_checks_balance_before_output_proofs() {
+        let secp = secp256k1_zkp::Secp256k1::new();
+        let asset = AssetId::LIQUIDTESTNET_BTC;
+        let mut output = explicit_spent_output(asset, 900);
+        output.witness.rangeproof = nonempty_rangeproof(&secp, asset, 900);
+        let tx = transaction_with_outputs(vec![output, TxOut::new_fee(50, asset)]);
+        let spent_utxo = explicit_spent_output(asset, 1_000);
+
+        assert_eq!(
+            tx.verify_tx_amt_proofs(&secp, &[spent_utxo]),
+            Err(VerificationError::BalanceCheckFailed),
+        );
+    }
+
+    #[test]
+    fn verify_amount_proofs_checks_all_rangeproofs_before_surjection_proofs() {
+        let secp = secp256k1_zkp::Secp256k1::new();
+        let asset = AssetId::LIQUIDTESTNET_BTC;
+        let mut earlier_surjection_fault = explicit_spent_output(asset, 400);
+        earlier_surjection_fault.witness.surjection_proof =
+            nonempty_surjection_proof(&secp, asset);
+        let mut later_range_fault = explicit_spent_output(asset, 500);
+        later_range_fault.witness.rangeproof = nonempty_rangeproof(&secp, asset, 500);
+        let tx = transaction_with_outputs(vec![
+            earlier_surjection_fault,
+            later_range_fault,
+            TxOut::new_fee(100, asset),
+        ]);
+        let spent_utxo = explicit_spent_output(asset, 1_000);
+
+        assert_eq!(
+            tx.verify_tx_amt_proofs(&secp, &[spent_utxo]),
+            Err(VerificationError::UnexpectedRangeProof(1)),
+        );
     }
 
     #[test]
@@ -2382,7 +2710,7 @@ mod tests {
         let mut tx = Transaction {
             version: 2,
             lock_time: crate::LockTime::ZERO,
-            input: vec![TxIn::default()],
+            input: vec![non_coinbase_input(0)],
             output: vec![
                 TxOut {
                     asset: Asset::Explicit(asset),
